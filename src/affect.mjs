@@ -13,6 +13,20 @@ import { evaluateAffectSignal } from './scorer.mjs';
 
 export const AFFECT_SCHEMA_VERSION = 1;
 const BASELINE = Object.freeze({ valence: 0, arousal: 0.25, trust: 0.5, intimacy: 0.4 });
+const TRACE_ERROR_MAX_CHARS = 200;
+
+/**
+ * 脱敏并截断错误摘要，保证旁路日志绝不落下未脱敏凭据。
+ * @param {unknown} err
+ * @returns {string}
+ */
+function sanitizeError(err) {
+  const raw = err instanceof Error ? err.message : String(err ?? '');
+  return raw
+    .replace(/Bearer\s+\S+/gi, 'Bearer [REDACTED]')
+    .replace(/\b(?:sk|rk|pk)-[A-Za-z0-9_-]{8,}\b/g, '[REDACTED]')
+    .slice(0, TRACE_ERROR_MAX_CHARS);
+}
 
 /**
  * 截断数值至 [min, max]。
@@ -59,6 +73,8 @@ function decayTowardsBaseline(state, elapsedHours) {
  *   stateDir: string,
  *   autoWriteSalience?: boolean,
  *   evaluate?: typeof evaluateAffectSignal,
+ *   traceDir?: string,
+ *   enableTrace?: boolean,
  * }} opts
  */
 export function createAffectOrgan(opts) {
@@ -72,8 +88,29 @@ export function createAffectOrgan(opts) {
   const { organ, stateDir } = opts;
   const autoWriteSalience = opts.autoWriteSalience !== false;
   const evaluate = typeof opts.evaluate === 'function' ? opts.evaluate : evaluateAffectSignal;
+  // 旁路可观测日志：独立目录与文件名，绝不污染业务轨迹 affect-log.jsonl
+  const enableTrace = opts.enableTrace !== false;
+  const traceDir = typeof opts.traceDir === 'string' && opts.traceDir.trim()
+    ? opts.traceDir.trim()
+    : path.join(stateDir, 'trace');
   /** @type {(() => void) | null} */
   let unsub = null;
+
+  /**
+   * 追加一条旁路观测条目；目录不可写或写入异常一律静默降级，绝不阻断主流程。
+   * @param {Record<string, any>} entry
+   */
+  function appendTrace(entry) {
+    if (!enableTrace) return;
+    try {
+      fs.mkdirSync(traceDir, { recursive: true });
+      const ts = String(entry.ts || '');
+      const ym = /^\d{4}-\d{2}/.test(ts) ? ts.slice(0, 7).replace('-', '') : new Date().toISOString().slice(0, 7).replace('-', '');
+      fs.appendFileSync(path.join(traceDir, `affect-trace-${ym}.jsonl`), `${JSON.stringify(entry)}\n`, 'utf8');
+    } catch {
+      /* 旁路观测失败静默吞错，绝不影响情感评估与 salience 写回 */
+    }
+  }
 
   /**
    * @param {string} personaId
@@ -141,6 +178,7 @@ export function createAffectOrgan(opts) {
    * @param {{ now?: Date }} [opts2]
    */
   function processMemoryEvent(evt, opts2 = {}) {
+    const startedAt = Date.now();
     const personaId = safePersona(evt.personaId || 'default');
     const nowDate = opts2.now instanceof Date ? opts2.now : new Date();
     const signal = evaluate(String(evt.text || ''));
@@ -151,7 +189,19 @@ export function createAffectOrgan(opts) {
       signal.intimacyDelta !== 0 ||
       signal.suggestedSalience !== null;
 
-    if (!hasShift) return { recorded: false, signal };
+    if (!hasShift) {
+      appendTrace({
+        ts: nowDate.toISOString(),
+        personaId,
+        sourceMemoryId: evt.id || null,
+        entryId: null,
+        recorded: false,
+        latencyMs: Date.now() - startedAt,
+        salienceWriteOk: false,
+        error: '',
+      });
+      return { recorded: false, signal };
+    }
 
     const cur = getState(personaId, { now: nowDate });
     const nextState = {
@@ -179,6 +229,8 @@ export function createAffectOrgan(opts) {
       reason: signal.reason,
     };
 
+    let salienceWriteOk = false;
+    let error = '';
     if (autoWriteSalience && signal.suggestedSalience && evt.id) {
       try {
         organ.setSalience(evt.id, signal.suggestedSalience, {
@@ -187,7 +239,9 @@ export function createAffectOrgan(opts) {
           now: nowDate,
         });
         entry.appliedSalience = signal.suggestedSalience;
-      } catch {
+        salienceWriteOk = true;
+      } catch (err) {
+        error = sanitizeError(err);
         /* 写回失败不阻断状态日志 */
       }
     }
@@ -195,6 +249,17 @@ export function createAffectOrgan(opts) {
     const logPath = logPathOf(personaId);
     fs.mkdirSync(path.dirname(logPath), { recursive: true });
     fs.appendFileSync(logPath, `${JSON.stringify(entry)}\n`, 'utf8');
+
+    appendTrace({
+      ts: entry.ts,
+      personaId,
+      sourceMemoryId: entry.sourceMemoryId,
+      entryId: entry.entryId,
+      recorded: true,
+      latencyMs: Date.now() - startedAt,
+      salienceWriteOk,
+      error,
+    });
     return { recorded: true, entry, signal };
   }
 

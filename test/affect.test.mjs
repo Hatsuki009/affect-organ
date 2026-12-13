@@ -96,3 +96,96 @@ describe('affect-organ × memory-core/organ v1.0 双器官独立联动', () => {
     assert.equal(sBob.events, 0, 'bob 与 alice 角色状态必须完全物理隔离');
   });
 });
+
+describe('affect-organ 旁路可观测日志（只追加 JSONL，失败静默降级）', () => {
+  const dirs = [];
+  after(() => {
+    for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
+  });
+
+  function readTraceRows(traceDir) {
+    if (!fs.existsSync(traceDir)) return [];
+    const files = fs.readdirSync(traceDir).filter((f) => /^affect-trace-\d{6}\.jsonl$/.test(f));
+    const rows = [];
+    for (const f of files) {
+      for (const line of fs.readFileSync(path.join(traceDir, f), 'utf8').split(/\r?\n/)) {
+        const s = line.trim();
+        if (s) rows.push(JSON.parse(s));
+      }
+    }
+    return rows;
+  }
+
+  it('正常评估与写回后，旁路 JSONL 准确记录 latencyMs 与 salienceWriteOk: true，且不污染业务轨迹文件', () => {
+    const { tmp, memRoot, stateDir } = makeWorkspace();
+    dirs.push(tmp);
+    const traceDir = path.join(tmp, 'affect-trace');
+
+    const rawRel = 'raw/202612/s9.jsonl';
+    fs.writeFileSync(
+      path.join(memRoot, rawRel),
+      `${JSON.stringify({ role: 'user', text: '谢谢你一直这么靠谱，约定以后每次上线都一起守着。', ts: '2026-12-08T10:00:00+08:00' })}\n`,
+      'utf8',
+    );
+
+    const organ = openMemoryOrgan(memRoot);
+    const affect = createAffectOrgan({ organ, stateDir, traceDir });
+    affect.attach();
+
+    const w = organ.remember({
+      text: '用户感谢陪伴修复上线，称赞靠谱并约定以后每次上线一起守着',
+      kind: 'life',
+      evidenceRefs: [{ sessionId: 's9', rawFile: rawRel, line: 1, ts: '2026-12-08T10:00:00+08:00' }],
+    });
+    assert.equal(w.ok, true);
+
+    const rows = readTraceRows(traceDir);
+    assert.equal(rows.length, 1);
+    const row = rows[0];
+    assert.equal(row.salienceWriteOk, true);
+    assert.equal(row.error, '');
+    assert.equal(row.recorded, true);
+    assert.equal(row.personaId, 'default');
+    assert.equal(row.sourceMemoryId, w.id);
+    assert.equal(typeof row.entryId, 'string');
+    assert.ok(row.entryId.length > 0);
+    assert.equal(typeof row.latencyMs, 'number');
+    assert.ok(Number.isFinite(row.latencyMs) && row.latencyMs >= 0, `latencyMs 必须为非负实测值，实际=${row.latencyMs}`);
+    assert.ok(Number.isFinite(Date.parse(row.ts)), `ts 必须是合法 ISO 时间戳，实际=${row.ts}`);
+
+    // 旁路日志独立成文件，绝不污染业务轨迹 affect-log.jsonl
+    assert.equal(fs.existsSync(path.join(stateDir, 'default', 'affect-log.jsonl')), true);
+    assert.equal(fs.existsSync(path.join(traceDir, 'affect-log.jsonl')), false);
+    affect.detach();
+  });
+
+  it('旁路日志路径不可写时主流程照常成功返回，不抛异常', () => {
+    const { tmp, memRoot, stateDir } = makeWorkspace();
+    dirs.push(tmp);
+
+    // 用普通文件占位父路径，使 mkdirSync / appendFileSync 必然失败
+    const blocker = path.join(tmp, 'blocker');
+    fs.writeFileSync(blocker, 'not-a-dir', 'utf8');
+    const traceDir = path.join(blocker, 'trace');
+
+    const organ = openMemoryOrgan(memRoot);
+    const affect = createAffectOrgan({ organ, stateDir, traceDir });
+
+    let res = null;
+    assert.doesNotThrow(() => {
+      res = affect.processMemoryEvent({
+        id: 'n-block',
+        personaId: 'default',
+        text: '谢谢你一直这么靠谱，约定以后每次上线都一起守着',
+        evidenceRefs: [],
+      });
+    });
+
+    assert.equal(res.recorded, true);
+    assert.equal(res.entry.sourceMemoryId, 'n-block');
+    // 业务轨迹与情感评估行为不受旁路失败影响
+    assert.equal(fs.existsSync(path.join(stateDir, 'default', 'affect-log.jsonl')), true);
+    assert.equal(affect.getState('default').events, 1);
+    assert.equal(fs.existsSync(traceDir), false);
+  });
+});
