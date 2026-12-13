@@ -1,0 +1,24 @@
+{
+  "name": "affect-organ",
+  "version": "0.1.0",
+  "description": "Independent emotion & relationship state organ built strictly on top of memory-core/organ v1.0 (zero internal coupling, evidenceRefs-grounded).",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    ".": "./src/affect.mjs",
+    "./scorer": "./src/scorer.mjs"
+  },
+  "bin": {
+    "affect-demo": "bin/affect-demo.mjs"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "demo": "node bin/affect-demo.mjs"
+  },
+  "dependencies": {
+    "memory-core": "file:../memory-core"
+  }
+}
