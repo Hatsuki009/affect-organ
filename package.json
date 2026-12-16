@@ -14,11 +14,26 @@
   "engines": {
     "node": ">=18"
   },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Hatsuki009/affect-organ.git"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
     "test": "node --test test/*.test.mjs",
     "demo": "node bin/affect-demo.mjs"
   },
-  "dependencies": {
-    "memory-core": "file:../memory-core"
+  "peerDependencies": {
+    "memory-core": ">=2.0.0"
+  },
+  "peerDependenciesMeta": {
+    "memory-core": {
+      "optional": true
+    }
   }
 }
